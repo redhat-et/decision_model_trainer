@@ -217,6 +217,55 @@ def build_training_args(config: TrainingConfig | dict[str, Any], output_path: Pa
     return TrainingArguments(**values)
 
 
+class _GpuMemoryTracker:
+    def __init__(self, device: str):
+        self.device = device
+        self._torch = None
+        self._overall: dict[str, float] = {}
+        self.total_memory_bytes: float | None = None
+        if not device.startswith("cuda"):
+            return
+        try:
+            import torch
+        except ImportError:
+            return
+        if not torch.cuda.is_available():
+            return
+        self._torch = torch
+        self.total_memory_bytes = float(torch.cuda.get_device_properties(device).total_memory)
+
+    @property
+    def enabled(self) -> bool:
+        return self._torch is not None
+
+    def begin_stage(self) -> None:
+        if self.enabled:
+            self._torch.cuda.reset_peak_memory_stats(self.device)
+
+    def end_stage(self, stage: str) -> dict[str, float]:
+        if not self.enabled:
+            return {}
+        self._torch.cuda.synchronize(self.device)
+        values = {
+            "allocated_bytes": float(self._torch.cuda.max_memory_allocated(self.device)),
+            "reserved_bytes": float(self._torch.cuda.max_memory_reserved(self.device)),
+        }
+        for name, value in values.items():
+            self._overall[name] = max(self._overall.get(name, 0.0), value)
+        return {
+            f"gpu_memory_peak_{stage}_{name}": value for name, value in values.items()
+        }
+
+    def overall_metrics(self) -> dict[str, float]:
+        if not self.enabled:
+            return {}
+        return {
+            "gpu_memory_total_bytes": self.total_memory_bytes,
+            "gpu_memory_peak_allocated_bytes": self._overall["allocated_bytes"],
+            "gpu_memory_peak_reserved_bytes": self._overall["reserved_bytes"],
+        }
+
+
 def save_model(
     model, tokenizer, output_path: Path, config: TrainingConfig | dict[str, Any]
 ) -> None:
@@ -236,14 +285,19 @@ def train_from_config(
     started_at = perf_counter()
     config = resolve_config(config)
     device = resolve_device(config)
+    gpu_tracker = _GpuMemoryTracker(device)
+    gpu_metrics: dict[str, float] = {}
     if progress:
         progress(f"Using device: {device}")
 
+    gpu_tracker.begin_stage()
     FastDecisionModel, model, tokenizer = load_model(config)
+    gpu_metrics.update(gpu_tracker.end_stage("model_load"))
     train_sets = []
     eval_sets = []
     test_sets = []
     train_reports = []
+    gpu_tracker.begin_stage()
     for index, dataset_config in enumerate(config.datasets):
         train_dataset = load_dataset(dataset_config, split=dataset_config.train_split)
         items, report = FastDecisionModel.build_dataset(train_dataset, tokenizer, model)
@@ -270,6 +324,7 @@ def train_from_config(
         if test_items_for_source is not None:
             test_sets.append(test_items_for_source)
         train_reports.append(report)
+    gpu_metrics.update(gpu_tracker.end_stage("dataset_preparation"))
 
     weights = [dataset.weight for dataset in config.datasets]
     train_items = _mix_items(train_sets, weights, config.seed)
@@ -303,10 +358,13 @@ def train_from_config(
     if test_items is not None:
         metrics["dataset_test_items"] = float(len(test_items))
 
+    gpu_tracker.begin_stage()
     before_lora_metrics = report_accuracy(
         FastDecisionModel, model, tokenizer, datasets, "before_lora", progress
     )
+    gpu_metrics.update(gpu_tracker.end_stage("before_lora_evaluation"))
 
+    gpu_tracker.begin_stage()
     model = FastDecisionModel.get_peft_model(
         model,
         r=model_config.lora_r,
@@ -315,7 +373,9 @@ def train_from_config(
         use_gradient_checkpointing=model_config.gradient_checkpointing,
         random_state=config.seed,
     )
+    gpu_metrics.update(gpu_tracker.end_stage("lora_setup"))
 
+    gpu_tracker.begin_stage()
     trainer = DecisionTrainer(
         model=model,
         processing_class=tokenizer,
@@ -324,6 +384,7 @@ def train_from_config(
         args=build_training_args(config, output_path),
     )
     train_result = trainer.train(resume_from_checkpoint=config.resume_from_checkpoint)
+    gpu_metrics.update(gpu_tracker.end_stage("training"))
     if train_result is not None and hasattr(train_result, "metrics"):
         metrics.update(
             {
@@ -332,25 +393,37 @@ def train_from_config(
                 if isinstance(value, Real) and not isinstance(value, bool)
             }
         )
+    gpu_tracker.begin_stage()
     after_lora_metrics = report_accuracy(
         FastDecisionModel, model, tokenizer, datasets, "after_lora", progress
     )
+    gpu_metrics.update(gpu_tracker.end_stage("after_lora_evaluation"))
+    gpu_tracker.begin_stage()
     save_model(model, tokenizer, output_path, config)
     tokenizer.save_pretrained(output_path)
+    gpu_metrics.update(gpu_tracker.end_stage("checkpoint_save"))
+    gpu_tracker.begin_stage()
     FastDecisionModel.calibrate(model, tokenizer, eval_items)
+    gpu_metrics.update(gpu_tracker.end_stage("calibration"))
+    gpu_tracker.begin_stage()
     after_calibration_metrics = report_accuracy(
         FastDecisionModel, model, tokenizer, datasets, "after_calibration", progress
     )
+    gpu_metrics.update(gpu_tracker.end_stage("after_calibration_evaluation"))
+    gpu_tracker.begin_stage()
     save_model(model, tokenizer, output_path, config)
+    gpu_metrics.update(gpu_tracker.end_stage("final_save"))
     merged_output = config.merged_output
     if merged_output:
         merged_output_path = Path(merged_output)
         merged_output_path.mkdir(parents=True, exist_ok=True)
+        gpu_tracker.begin_stage()
         model.save_pretrained_merged(
             merged_output_path,
             tokenizer,
             save_method=config.merged_save_method,
         )
+        gpu_metrics.update(gpu_tracker.end_stage("merged_save"))
         if progress:
             progress(f"Saved merged model to {merged_output_path}")
     if progress:
@@ -367,6 +440,16 @@ def train_from_config(
                     for name, value in split_metrics.items()
                 }
             )
+    metrics.update(gpu_metrics)
+    metrics.update(gpu_tracker.overall_metrics())
+    if gpu_tracker.enabled and progress:
+        allocated_gib = metrics["gpu_memory_peak_allocated_bytes"] / 2**30
+        reserved_gib = metrics["gpu_memory_peak_reserved_bytes"] / 2**30
+        total_gib = metrics["gpu_memory_total_bytes"] / 2**30
+        progress(
+            f"Peak GPU memory: {allocated_gib:.2f} GiB allocated, "
+            f"{reserved_gib:.2f} GiB reserved of {total_gib:.2f} GiB"
+        )
     metrics["training_total_seconds"] = perf_counter() - started_at
     return TrainingResult(
         output_path=output_path,

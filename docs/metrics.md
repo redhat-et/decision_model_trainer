@@ -7,6 +7,16 @@ several stages. A typical line looks like this:
 after_calibration eval accuracy: 0.8400, ece: 0.0340
 ```
 
+On CUDA runs, the training output also includes peak allocated and reserved GPU
+memory. The metrics artifact records the full-run peaks as
+`gpu_memory_peak_allocated_bytes` and `gpu_memory_peak_reserved_bytes`, along
+with `gpu_memory_total_bytes`. It also records stage-specific peaks such as
+`gpu_memory_peak_training_allocated_bytes` and
+`gpu_memory_peak_training_reserved_bytes`. CPU and MPS runs do not report these
+metrics. The reserved full-run peak is the best first estimate for selecting a
+GPU, but leave additional room for non-PyTorch CUDA allocations and operational
+headroom.
+
 ## Stages
 
 - `before_lora`: evaluation before the LoRA adapters have been trained. This is a baseline for the newly attached decision head.
