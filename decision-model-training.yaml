@@ -15,6 +15,10 @@ components:
           artifactType:
             schemaTitle: system.Model
             schemaVersion: 0.0.1
+        metrics:
+          artifactType:
+            schemaTitle: system.Metrics
+            schemaVersion: 0.0.1
         model:
           artifactType:
             schemaTitle: system.Model
@@ -33,11 +37,12 @@ deploymentSpec:
         - '{{$.outputs.artifacts[''model''].path}}'
         - '{{$.outputs.artifacts[''merged_model''].path}}'
         - '{{$.outputs.artifacts[''resolved_config''].path}}'
+        - '{{$.outputs.artifacts[''metrics''].path}}'
         command:
         - python
         - -m
         - decision_model_trainer.kfp_runner
-        image: quay.io/rh_ee_taagarwa/decision-model-trainer:v0.1.5
+        image: quay.io/rh_ee_taagarwa/decision-model-trainer:v0.1.6
         resources:
           accelerator:
             count: '1'
@@ -64,7 +69,7 @@ root:
       config_json:
         parameterType: STRING
 schemaVersion: 2.1.0
-sdkVersion: kfp-2.17.3
+sdkVersion: kfp-2.18.2
 ---
 platforms:
   kubernetes:
