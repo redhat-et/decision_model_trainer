@@ -80,6 +80,63 @@ def test_resolve_device_auto_detects_backend(monkeypatch, cuda, mps, expected):
     assert training.resolve_device({}) == expected
 
 
+def test_gpu_memory_tracker_reports_stage_and_overall_peaks(monkeypatch):
+    import torch
+
+    calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "reset_peak_memory_stats",
+        lambda device: calls.append(("reset", device)),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda device: calls.append(("sync", device))
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(total_memory=4 * 2**30),
+    )
+    allocated_peaks = iter([2**30, 4 * 2**30])
+    reserved_peaks = iter([3 * 2**30, 5 * 2**30])
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: next(allocated_peaks))
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device: next(reserved_peaks))
+
+    tracker = training._GpuMemoryTracker("cuda:1")
+    tracker.begin_stage()
+    first = tracker.end_stage("training")
+    tracker.begin_stage()
+    second = tracker.end_stage("evaluation")
+
+    assert first == {
+        "gpu_memory_peak_training_allocated_bytes": float(2**30),
+        "gpu_memory_peak_training_reserved_bytes": float(3 * 2**30),
+    }
+    assert second == {
+        "gpu_memory_peak_evaluation_allocated_bytes": float(4 * 2**30),
+        "gpu_memory_peak_evaluation_reserved_bytes": float(5 * 2**30),
+    }
+    assert tracker.overall_metrics() == {
+        "gpu_memory_total_bytes": float(4 * 2**30),
+        "gpu_memory_peak_allocated_bytes": float(4 * 2**30),
+        "gpu_memory_peak_reserved_bytes": float(5 * 2**30),
+    }
+    assert calls == [
+        ("reset", "cuda:1"),
+        ("sync", "cuda:1"),
+        ("reset", "cuda:1"),
+        ("sync", "cuda:1"),
+    ]
+
+
+def test_gpu_memory_peak_metrics_are_omitted_without_cuda():
+    tracker = training._GpuMemoryTracker("cpu")
+    tracker.begin_stage()
+    assert tracker.end_stage("training") == {}
+    assert tracker.overall_metrics() == {}
+
+
 def test_load_dataset_uses_local_path(tmp_path, monkeypatch):
     dataset_path = tmp_path / "dataset"
     dataset_path.mkdir()
