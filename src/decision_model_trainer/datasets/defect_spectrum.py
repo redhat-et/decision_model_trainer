@@ -15,7 +15,7 @@ class DefectSpectrum(DecisionDatasetAdapter):
     def load_data_for_product(self, product_name: str, product_path: Path):
         """Load the train and test data for a given product."""
         # Map defects to images
-        directories = list(product_path.glob("*"))
+        directories = [d for d in product_path.glob("*") if d.is_dir()]
         if len(directories) == 0:
             raise ValueError(f"No files found in folder {product_path}")
 
@@ -68,10 +68,10 @@ class DefectSpectrum(DecisionDatasetAdapter):
                         }
                     }
                 row = {
-                    "state": state,
+                    "state": json.dumps(state),
                     "images": [{"path": str(image_path)}],
-                    "questions": questions,
-                    "gold": gold,
+                    "questions": json.dumps(questions),
+                    "gold": json.dumps(gold),
                 }
                 rows.append(row)
 
