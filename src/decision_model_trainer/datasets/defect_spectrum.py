@@ -23,8 +23,11 @@ class DefectSpectrum(DecisionDatasetAdapter):
         defect_types = list(defect_type2images.keys())
 
         # Create training dataset
-        rows = []
+        # Ensure that there are some examples from each defect type in training
+        train_rows = []
+        test_rows = []
         for defect_type, images in defect_type2images.items():
+            rows = []
             for image_path in images:
                 state = {
                     "product_name": product_name,
@@ -75,13 +78,14 @@ class DefectSpectrum(DecisionDatasetAdapter):
                 }
                 rows.append(row)
 
-            # Split into train and test, at least 5 examples in test
+            # Split into train and test, at least 2 examples of each defect in train
             random.seed(42)
             random.shuffle(rows)
-            split_idx = max(int(len(rows) * 0.2), 5)
-            test_rows, train_rows = rows[:split_idx], rows[split_idx:]
+            split_idx = max(int(len(rows) * 0.8), 2)
+            train_rows.extend(rows[:split_idx]) 
+            test_rows.extend(rows[split_idx:])
             
-            return train_rows, test_rows
+        return train_rows, test_rows
 
 
     def load_data(self, *, name: str | None = None, split: str | None = None):
